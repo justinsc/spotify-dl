@@ -34,7 +34,7 @@ brew install spotify-dl
 ### From source
 
 ```
-cargo install --git https://github.com/GuillemCastro/spotify-dl.git
+cargo install --git https://github.com/justinsc/spotify-dl.git
 ```
 
 ## 🧭 Usage
@@ -61,6 +61,8 @@ ARGS:
 ```
 
 Songs, playlists and albums must be passed as Spotify URIs or URLs (e.g. `spotify:track:123456789abcdefghABCDEF` for songs and `spotify:playlist:123456789abcdefghABCDEF` for playlists or `https://open.spotify.com/playlist/123456789abcdefghABCDEF?si=1234567890`).
+
+If Spotify has replaced a track with a newer version, `spotify-dl` follows the redirect and downloads the replacement. The file keeps the name and tags of the track you requested.
 
 ## 📋 Examples
 

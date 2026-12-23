@@ -5,6 +5,7 @@ use std::time::Duration;
 use anyhow::Result;
 use futures::StreamExt;
 use futures::TryStreamExt;
+use indicatif::HumanBytes;
 use indicatif::MultiProgress;
 use indicatif::ProgressBar;
 use indicatif::ProgressState;
@@ -14,6 +15,7 @@ use librespot::core::session::Session;
 use crate::encoder;
 use crate::encoder::Format;
 use crate::encoder::Samples;
+use crate::relink;
 use crate::stream::Stream;
 use crate::stream::StreamEvent;
 use crate::stream::StreamEventChannel;
@@ -59,8 +61,12 @@ impl Downloader {
         tracks: Vec<Track>,
         options: &DownloadOptions,
     ) -> Result<()> {
-        futures::stream::iter(tracks)
-            .map(|track| self.download_track(track, options))
+        let total = tracks.len();
+        futures::stream::iter(tracks.into_iter().enumerate())
+            .map(|(i, track)| {
+                let index = if total > 1 { Some(i + 1) } else { None };
+                self.download_track(track, options, index)
+            })
             .buffer_unordered(options.parallel)
             .try_collect::<Vec<_>>()
             .await?;
@@ -69,14 +75,13 @@ impl Downloader {
     }
 
     #[tracing::instrument(name = "download_track", skip(self))]
-    async fn download_track(&self, track: Track, options: &DownloadOptions) -> Result<()> {
+    async fn download_track(&self, track: Track, options: &DownloadOptions, index: Option<usize>) -> Result<()> {
         let metadata = track.metadata(&self.session).await?;
         tracing::info!("Downloading track: {:?}", metadata.track_name);
 
         let path = options
             .destination
-            .join(metadata.to_string())
-            .with_extension(options.format.extension())
+            .join(file_name(&metadata.to_string(), index, options.format))
             .to_str()
             .ok_or(anyhow::anyhow!("Could not set the output path"))?
             .to_string();
@@ -90,6 +95,16 @@ impl Downloader {
         }
 
         let pb = self.add_progress_bar(&metadata);
+
+        // The file keeps the name and tags of the requested track, even if it was relinked.
+        let Some(track) = relink::resolve(&track, &self.session).await else {
+            self.fail_with_error(
+                &pb,
+                &metadata.to_string(),
+                "Track is not available on Spotify and has no playable alternatives",
+            );
+            return Ok(());
+        };
 
         let stream = Stream::new(self.session.clone());
         let channel = match stream.stream(track).await {
@@ -123,9 +138,14 @@ impl Downloader {
         stream.write_to_file(&path).await?;
 
         let tags = metadata.tags().await?;
-        encoder::tags::store_tags(path, &tags, options.format).await?;
+        encoder::tags::store_tags(path.clone(), &tags, options.format).await?;
 
-        pb.finish_with_message(format!("Downloaded {}", metadata.to_string()));
+        let size = tokio::fs::metadata(&path).await?.len();
+        pb.finish_with_message(format!(
+            "Downloaded {} ({})",
+            metadata.to_string(),
+            HumanBytes(size)
+        ));
         Ok(())
     }
 
@@ -134,7 +154,9 @@ impl Downloader {
             .progress_bar
             .add(ProgressBar::new(track.approx_size() as u64));
         pb.enable_steady_tick(Duration::from_millis(100));
-        pb.set_style(ProgressStyle::with_template("{spinner:.green} {msg} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {bytes}/{total_bytes} ({eta})")
+        // Progress is measured in decoded audio, which is much larger than the resulting file,
+        // so show a percentage instead of misleading sizes.
+        pb.set_style(ProgressStyle::with_template("{spinner:.green} {msg} [{elapsed_precise}] [{wide_bar:.cyan/blue}] {percent:>3}% ({eta})")
             // Infallible
             .unwrap()
             .with_key("eta", |state: &ProgressState, w: &mut dyn Write| write!(w, "{:.1}s", state.eta().as_secs_f64()).unwrap())
@@ -199,6 +221,39 @@ impl Downloader {
         S: Into<String>,
     {
         tracing::error!("Failed to download {}: {}", name, e.into());
-        pb.finish_with_message(console::style(format!("Failed! {}", name)).red().to_string());
+        // Unlike finishing, abandoning doesn't fill up the bar.
+        pb.abandon_with_message(console::style(format!("Failed! {}", name)).red().to_string());
+    }
+}
+
+/// Appends the extension instead of using `Path::with_extension`, which would replace
+/// everything after the last dot of the title (e.g. "Song (feat. Someone)").
+fn file_name(title: &str, index: Option<usize>, format: Format) -> String {
+    let extension = format.extension();
+    match index {
+        Some(i) => format!("{i:02} - {title}.{extension}"),
+        None => format!("{title}.{extension}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_name_keeps_dots_in_title() {
+        assert_eq!(
+            file_name("A - B (feat. C)", None, Format::Flac),
+            "A - B (feat. C).flac"
+        );
+        assert_eq!(
+            file_name("lau.ra - B", Some(7), Format::Flac),
+            "07 - lau.ra - B.flac"
+        );
+    }
+
+    #[test]
+    fn file_name_without_dots() {
+        assert_eq!(file_name("A - B", Some(12), Format::Flac), "12 - A - B.flac");
     }
 }
